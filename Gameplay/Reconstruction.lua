@@ -9,7 +9,7 @@ local function Repair(playerID, cityID, orderType, objectID)
     if not player or not player:IsHuman() or not city then return end
     local queue = city:GetBuildQueue()
     -- Ignore canceled, stale, or repeated production notifications.
-    if queue:GetCurrentProductionTypeHash() ~= project.Hash then return end
+    if queue:CurrentlyBuilding() ~= project.ProjectType then return end
     local key = tostring(playerID) .. ':' .. tostring(cityID)
     if busy[key] then return end
     busy[key] = true

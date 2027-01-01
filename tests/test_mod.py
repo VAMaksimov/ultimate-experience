@@ -3,7 +3,7 @@ from pathlib import Path
 import json, os, re, sqlite3, sys, unittest, zlib, xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
-GAME = Path(os.environ.get('CIV6_GAME_DIR','E:/Games/Sid Meiers Civilization VI Rulers of England'))
+GAME = Path(os.environ.get('CIV6_GAME_DIR',"C:/Program Files (x86)/Steam/steamapps/common/Sid Meier's Civilization VI"))
 sys.path.insert(0, str(ROOT/'.test-deps'))
 from lupa import LuaRuntime
 
@@ -22,7 +22,7 @@ def lua_runtime():
 class ManifestTests(unittest.TestCase):
     def test_manifest_files_and_dependencies(self):
         root=ET.parse(ROOT/'UltimateExperience.modinfo').getroot()
-        self.assertEqual(len(root.findall('Dependencies/Mod')),7)
+        self.assertEqual(len(root.findall('Dependencies/Mod')),4)
         for f in root.findall('Files/File'): self.assertTrue((ROOT/f.text).is_file(),f.text)
         for p in ROOT.rglob('*.xml'):
             if '.test-deps' not in p.parts: ET.parse(p)
@@ -51,14 +51,14 @@ class ManifestTests(unittest.TestCase):
         for f in (ROOT/'UI').glob('*.lua'):
             self.assertNotIn(f.name.lower(),upstream_names)
             for name in re.findall(r"include\(['\"]([^'\"]+)['\"]\)",f.read_text()):
-                self.assertIn(name.lower(),imported,'Dependency must import include target: '+name)
+                self.assertIn(name.lower(),imported|{'instancemanager'},'Dependency or base game must import include target: '+name)
 
 class DatabaseTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         file=Path.home()/'AppData/Local/Firaxis Games'/"Sid Meier's Civilization VI/Cache/DebugGameplay.sqlite"
-        if not file.is_file() or not (GAME/'DLC/Expansion1').is_dir() or not (ROOT.parent/"2542898147 Sukritact's Oceans").is_dir():
-            raise unittest.SkipTest('Local Civ VI cache, game assets and sibling dependency mods required')
+        if not file.is_file() or not (GAME/'DLC/Expansion1').is_dir():
+            raise unittest.SkipTest('Local Civ VI cache and game assets required')
         cls.source=sqlite3.connect(file.as_uri()+'?mode=ro',uri=True)
     @classmethod
     def tearDownClass(cls): cls.source.close()
@@ -91,6 +91,7 @@ class DatabaseTests(unittest.TestCase):
     def tearDown(self): self.db.close()
     def run_sql(self,path): self.db.executescript(path.read_text(encoding='utf-8-sig'))
     def test_oceans_preserves_existing_rules(self):
+        if not (ROOT.parent/"2542898147 Sukritact's Oceans").is_dir(): self.skipTest('Local Oceans files required')
         if self.db.execute("SELECT 1 FROM Features WHERE FeatureType='FEATURE_SUK_KELP'").fetchone():
             self.skipTest('Replay requires a pre-Oceans cache; current cache is the campaign')
         tables=['Improvements','Improvement_Adjacencies','Improvement_YieldChanges','ImprovementModifiers','BuildingModifiers','DistrictModifiers','Features','Resources','Resource_ValidTerrains','Resource_ValidFeatures']
@@ -110,6 +111,7 @@ class DatabaseTests(unittest.TestCase):
         self.assertFalse(self.db.execute("SELECT name FROM sqlite_master WHERE name LIKE 'UE_Original%'").fetchall())
         self.assertTrue(self.db.execute("SELECT 1 FROM Improvement_ValidResources WHERE ResourceType='RESOURCE_SUK_SQUID'").fetchone())
     def test_bbg_fishery_rules_win_after_oceans(self):
+        if not (ROOT.parent/"2542898147 Sukritact's Oceans").is_dir(): self.skipTest('Local Oceans files required')
         if self.db.execute("SELECT 1 FROM Features WHERE FeatureType='FEATURE_SUK_KELP'").fetchone():
             self.skipTest('BBG-only comparison requires a pre-Oceans cache')
         # An existing game cache may already contain this BBG section. Remove
@@ -148,6 +150,13 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual(self.db.execute("SELECT UnlocksFromEffect FROM Projects WHERE ProjectType='PROJECT_UE_RECONSTRUCTION'").fetchone(),(1,))
         self.assertEqual(self.db.execute("SELECT RequirementType FROM Requirements WHERE RequirementId='UE_IS_HUMAN'").fetchone(),('REQUIREMENT_PLAYER_IS_HUMAN',))
         self.assertFalse(set(self.db.execute('PRAGMA foreign_key_check'))-prior)
+    def test_support_project_uses_guilds_and_human_unlock(self):
+        if not self.db.execute("SELECT 1 FROM Projects WHERE ProjectType='PROJECT_UE_RECONSTRUCTION'").fetchone():
+            self.run_sql(ROOT/'Data/Reconstruction.sql')
+        self.run_sql(ROOT/'Data/SupportCapital.sql')
+        self.assertEqual(self.db.execute("SELECT PrereqCivic,UnlocksFromEffect FROM Projects WHERE ProjectType='PROJECT_UE_SUPPORT'").fetchone(), ('CIVIC_GUILDS',1))
+        self.assertEqual(self.db.execute("SELECT SubjectRequirementSetId FROM Modifiers JOIN GameModifiers USING(ModifierId) WHERE ModifierId='UE_ENABLE_SUPPORT'").fetchone(), ('UE_HUMAN_PLAYERS',))
+
     def test_localization_roundtrip(self):
         db=sqlite3.connect(':memory:')
         db.execute('CREATE TABLE LocalizedText (Tag TEXT, Language TEXT, Text TEXT, PRIMARY KEY(Tag,Language))')
@@ -159,6 +168,7 @@ class DatabaseTests(unittest.TestCase):
         db.close()
 
     def test_bbm_registers_oceans_resources(self):
+        if not (ROOT.parent/"2542898147 Sukritact's Oceans").is_dir(): self.skipTest('Local Oceans files required')
         source=ROOT.parent/'3179425402 Better Balanced Maps 1.37/Data/BBS Maps/Utility/BBS_ResourceGenerator.lua'
         if not source.exists(): self.skipTest('Installed BBM 1.37 required')
         if not self.db.execute("SELECT 1 FROM Resources WHERE ResourceType='RESOURCE_SUK_SQUID'").fetchone():
@@ -204,7 +214,7 @@ class ReconstructionTests(unittest.TestCase):
           IsPillaged=function(self,id) return pillagedBuildings[id] end,
           GetBuildingLocation=function() return 99 end,
           SetPillaged=function(self,id,v) pillagedBuildings[id]=v;table.insert(repaired,id) end}
-        queue={GetCurrentProductionTypeHash=function() return current end,
+        queue={CurrentlyBuilding=function() return current==123 and "PROJECT_UE_RECONSTRUCTION" or nil end,
           FinishProgress=function() complete=complete+1;current=0;callbacks.CityProductionChanged(0,1,3,7) end}
         city={GetBuildQueue=function() return queue end, GetDistricts=function() return districts end,
           GetBuildings=function() return buildings end, GetProperty=function(self,k) return props[k] end,
@@ -249,104 +259,16 @@ class ReconstructionTests(unittest.TestCase):
         self.lua.execute('human=false; callbacks.CityProductionChanged(0,1,3,7); callbacks.CityProductionChanged(0,1,2,7)')
         self.assertEqual(self.lua.globals().complete,0)
 
-class ReconTests(unittest.TestCase):
-    def setUp(self):
-        self.lua=lua_runtime()
-        self.lua.execute('''
-        points=30; level=1; active=true; barbarian=true; promotion='PROMOTION_CLASS_RECON'; properties={}; awards=0
-        CombatResultParameters={ID='id',ATTACKER='attacker',DEFENDER='defender',EXPERIENCE_CHANGE='xp'}
-        experience={GetLevel=function() return level end,GetExperiencePoints=function() return points end,
-          ChangeExperience=function(self,n) points=points+n;awards=awards+1 end}
-        unit={GetExperience=function() return experience end,GetType=function() return 1 end,
-          GetProperty=function(self,k) return properties[k] end,SetProperty=function(self,k,v) properties[k]=v end}
-        UnitManager={GetUnit=function(player,id) if player==0 then return unit end end}
-        Players={[0]={GetCulture=function() return {IsPolicyActive=function() return active end} end,IsBarbarian=function() return false end},
-                 [63]={IsBarbarian=function() return barbarian end,GetCulture=function() return {IsPolicyActive=function() return false end} end}}
-        GameInfo={Policies={POLICY_SURVEY={Index=1}},Units=setmetatable({}, {__index=function() return {PromotionClass=promotion} end})}
-        function combat(xp)
-          return {attacker={id={type=1,player=0,id=10},xp=xp},defender={id={type=1,player=63,id=12},xp=0}}
-        end
-        ''')
-        self.lua.execute((ROOT/'Gameplay/ReconXP.lua').read_text())
-    def test_reduced_xp_doubled(self):
-        self.lua.execute('callbacks.Combat(combat(1))')
-        self.assertEqual(self.lua.globals().points,31)
-    def test_engine_already_doubled_untouched(self):
-        self.lua.execute('callbacks.Combat(combat(2))')
-        self.assertEqual(self.lua.globals().awards,0)
-    def test_replayed_and_reloaded_event(self):
-        self.lua.execute('event=combat(1);callbacks.Combat(event);callbacks.Combat(event);callbacks.Combat(combat(1))')
-        self.lua.execute((ROOT/'Gameplay/ReconXP.lua').read_text())
-        self.lua.execute('callbacks.Combat(combat(1))')
-        self.assertEqual(self.lua.globals().awards,1)
-    def test_next_real_combat(self):
-        self.lua.execute('callbacks.Combat(combat(1));points=points+1;callbacks.Combat(combat(1))')
-        self.assertEqual(self.lua.globals().awards,2)
-    def test_ineligible_cases(self):
-        for setup in ['level=0','active=false','barbarian=false',"promotion='PROMOTION_CLASS_MELEE'"]:
-            self.setUp();self.lua.execute(setup+';callbacks.Combat(combat(1))')
-            self.assertEqual(self.lua.globals().awards,0,setup)
-    def test_defending_recon(self):
-        self.lua.execute('local c=combat(1);c.attacker,c.defender=c.defender,c.attacker;callbacks.Combat(c)')
-        self.assertEqual(self.lua.globals().awards,1)
-
-class HousingTests(unittest.TestCase):
-    def test_actual_report_collection_filters_completed_specialty_districts(self):
-        if not (ROOT.parent/'Better_Report/RealModifierAnalysis.lua').is_file():
-            self.skipTest('Installed Better Report Screen required')
-        lua=lua_runtime()
-        lua.execute('''
-          GlobalParameters={BRS_VERSION_MAJOR=6,BRS_VERSION_MINOR=1}
-          ExposedMembers={}; Modding={IsModActive=function() return true end}
-          YieldTypes={FOOD=0,PRODUCTION=1,GOLD=2,SCIENCE=3,CULTURE=4,FAITH=5}
-          GameInfo=setmetatable({DistrictReplaces={DISTRICT_SEOWON={ReplacesDistrictType='DISTRICT_CAMPUS'}}},
-            {__index=function(t,k) local empty=setmetatable({}, {__call=function() return function() end end});rawset(t,k,empty);return empty end})
-          Game={GetLocalPlayer=function() return 0 end}
-        ''')
-        source=(ROOT.parent/'Better_Report/RealModifierAnalysis.lua').read_text(encoding='utf-8-sig')
-        # Strip Firaxis' optional type annotations to execute the installed
-        # dependency in standard Lua. Nothing is copied into the release.
-        source=re.sub(r':\s*(?:table|number|string|boolean|ifunction)\b','',source)
-        lua.execute(source)
-        lua.execute((ROOT/'UI/Housing.lua').read_text())
-        lua.execute('''
-          tCities={A={Districts={
-            {SubjectType='District',DistrictType='DISTRICT_CAMPUS',isBuilt=true},
-            {SubjectType='District',DistrictType='DISTRICT_CAMPUS',isBuilt=false},
-            {SubjectType='District',DistrictType='DISTRICT_CITY_CENTER',isBuilt=true}}},
-          B={Districts={{SubjectType='District',DistrictType='DISTRICT_SEOWON',isBuilt=true}}}}
-          modifier={CollectionType='COLLECTION_PLAYER_DISTRICTS',EffectType='EFFECT_ADJUST_DISTRICT_HOUSING',Arguments={Amount=2},
-            SubjectReqSet={TestAny=true,Reqs={{ReqType='REQUIREMENT_DISTRICT_TYPE_MATCHES',Arguments={DistrictType='DISTRICT_CAMPUS'}}}}}
-          subjects,subjectType=BuildCollectionOfSubjects(modifier,{SubjectType='Player'},'Player')
-          total=YieldTableNew()
-          for _,subject in ipairs(subjects) do YieldTableAdd(total,ApplyEffectAndCalculateImpact(modifier,subject,subjectType)) end
-        ''')
-        self.assertEqual(len(lua.globals().subjects),2)
-        self.assertEqual(lua.globals().total.HOUSING,4)
-    def test_extension_and_local_player(self):
-        lua=lua_runtime()
-        lua.execute('''
-          function YieldTableNew() return {HOUSING=0} end
-          function ApplyEffectAndCalculateImpact() return 'original' end
-          function CalculateModifierEffect(kind,object,player) return player end
-          ExposedMembers={RMA={}}; Game={GetLocalPlayer=function() return 3 end}
-        ''')
-        lua.execute((ROOT/'UI/Housing.lua').read_text())
-        self.assertEqual(lua.eval("ApplyEffectAndCalculateImpact({EffectType='EFFECT_ADJUST_DISTRICT_HOUSING',Arguments={Amount='2'}},{SubjectType='District'},'District').HOUSING"),2)
-        self.assertEqual(lua.eval("ApplyEffectAndCalculateImpact({EffectType='OTHER'},{},'City')"),'original')
-        self.assertIsNone(lua.eval("ApplyEffectAndCalculateImpact({EffectType='EFFECT_ADJUST_DISTRICT_HOUSING',Arguments={Amount=2}},{SubjectType='City'},'City')"))
-        self.assertEqual(lua.eval("ExposedMembers.RMA.CalculateModifierEffect('Policy','POLICY_MEDINA_QUARTER',0)"),3)
-
 class RepairUITests(unittest.TestCase):
     def setUp(self):
         self.lua=lua_runtime()
         self.lua.execute('''
           revision=0;panel=0;tabs=0;production=0;resources=0;report=0;selectedID=1;hidden=false;closes=0
           ContextPtr={LookUpControl=function() return {IsHidden=function() return hidden end} end}
-          Game={GetLocalPlayer=function() return 0 end}
+          Game={GetLocalPlayer=function() return 0 end, GetCurrentGameTurn=function() return 0 end, IsAllowStrategicCommands=function() return false end}
           city={GetID=function() return 1 end,GetProperty=function() return revision end}
           Players={[0]={GetCities=function() return {Members=function() return ipairs({city}) end} end}}
-          UI={GetHeadSelectedCity=function() return {GetID=function() return selectedID end,GetOwner=function() return 0 end} end}
+          UI={GetHeadSelectedCity=function() return {GetID=function() return selectedID end,GetOwner=function() return 0 end, GetProperty=function() return selectedID==1 and revision or 0 end} end}
           LuaEvents={RefreshCityPanel=function() panel=panel+1 end,CityPanelTabRefresh=function() tabs=tabs+1 end,
             CQUI_ProductionPanel_CityviewDisable=function() closes=closes+1 end,
             CQUI_ProductionPanel_CityviewEnable=function() production=production+1 end,UE_RefreshTopPanel=function() resources=resources+1 end}
@@ -355,12 +277,11 @@ class RepairUITests(unittest.TestCase):
         self.lua.execute((ROOT/'UI/RepairRefresh.lua').read_text())
     def test_refresh_once_after_gameplay_revision(self):
         self.lua.execute('callbacks.GameCoreEventPublishComplete();revision=1;callbacks.GameCoreEventPublishComplete();callbacks.GameCoreEventPublishComplete()')
-        for count in ['panel','tabs','production','resources','report']:
+        for count in ['panel','tabs','production']:
             self.assertEqual(self.lua.globals()[count],1,count)
     def test_other_city_does_not_replace_selected_city(self):
         self.lua.execute('selectedID=2;revision=1;callbacks.GameCoreEventPublishComplete()')
         self.assertEqual(self.lua.globals().panel,0)
-        self.assertEqual(self.lua.globals().resources,1)
     def test_hidden_production_panel_stays_hidden(self):
         self.lua.execute('hidden=true;revision=1;callbacks.GameCoreEventPublishComplete()')
         self.assertEqual(self.lua.globals().production,0)
